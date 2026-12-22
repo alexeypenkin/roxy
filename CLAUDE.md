@@ -8,6 +8,7 @@ Logging HTTP/HTTPS/WS/WSS proxy in Rust. Output layout and options: see README.m
 - `src/proxy.rs`: connection handling, CONNECT/TLS interception, one request/response exchange
 - `src/http.rs`: HTTP/1.x head parsing and body relaying (Content-Length, chunked, until-close)
 - `src/recorder.rs`: file naming, access.log, body files (decompression, sniffing, multipart hand-off)
+- `src/upstream.rs`: outbound proxy (env variables as curl reads them, HTTP/HTTPS/SOCKS connect)
 - `src/ws.rs`: WebSocket relay, one file per message
 - `src/multipart.rs`: splitting multipart bodies into parts
 - `src/mime.rs`: Content-Type to extension, from `assets/mime.types` (Apache httpd) plus overrides

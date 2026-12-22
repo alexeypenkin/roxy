@@ -8,6 +8,7 @@ mod multipart;
 mod proxy;
 mod recorder;
 mod sniff;
+mod upstream;
 mod ws;
 
 use std::net::{IpAddr, SocketAddr};
@@ -63,6 +64,21 @@ struct Args {
     #[arg(short = 'k', long)]
     insecure: bool,
 
+    /// Send all upstream traffic through this proxy instead of the one from
+    /// the environment (http_proxy, https_proxy, all_proxy). Schemes: http,
+    /// https, socks4, socks4a, socks5, socks5h
+    #[arg(long, value_name = "URL", conflicts_with = "no_upstream_proxy")]
+    upstream_proxy: Option<String>,
+
+    /// Hosts to reach without the upstream proxy, like no_proxy (overrides
+    /// no_proxy/NO_PROXY)
+    #[arg(long, value_name = "LIST")]
+    upstream_no_proxy: Option<String>,
+
+    /// Connect to servers directly, ignoring the proxy environment variables
+    #[arg(long)]
+    no_upstream_proxy: bool,
+
     /// Store bodies exactly as transferred (do not undo gzip/deflate/br)
     #[arg(long)]
     raw_bodies: bool,
@@ -96,6 +112,8 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("cannot listen on {addr}"))?;
+
+    let proxies = upstream_proxies(&args)?;
 
     let proxy_host = if args.listen.is_unspecified() {
         "127.0.0.1".to_string()
@@ -145,6 +163,7 @@ async fn main() -> Result<()> {
             .join(rec.session())
             .display()
     );
+    print_upstream(&proxies);
     if args.insecure {
         println!("  WARNING        : upstream certificates are NOT verified (--insecure)");
     }
@@ -159,6 +178,7 @@ async fn main() -> Result<()> {
             decode: !args.raw_bodies,
             multipart_max: args.multipart_max_mb.saturating_mul(1024 * 1024),
         },
+        proxies,
         verbose: args.verbose,
     });
 
@@ -183,6 +203,65 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Upstream proxies from the options or, as curl reads them, from the
+/// environment. Proxies pointing back at roxy itself are dropped.
+fn upstream_proxies(args: &Args) -> Result<upstream::Proxies> {
+    let mut proxies = if args.no_upstream_proxy {
+        upstream::Proxies::default()
+    } else if let Some(url) = &args.upstream_proxy {
+        let url = upstream::ProxyUrl::parse(url).context("in --upstream-proxy")?;
+        upstream::Proxies::fixed(url, "")
+    } else {
+        upstream::Proxies::from_env(|name| std::env::var(name).ok())?
+    };
+    if args.upstream_proxy.is_some() || args.upstream_no_proxy.is_some() {
+        let list = args.upstream_no_proxy.clone().or_else(|| {
+            ["no_proxy", "NO_PROXY"]
+                .iter()
+                .find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
+        });
+        proxies.set_no_proxy(&list.unwrap_or_default());
+    }
+    let is_self = |p: &upstream::ProxyUrl| {
+        if p.port != args.port {
+            return false;
+        }
+        let host = p.host.trim_end_matches('.');
+        match host.parse::<IpAddr>() {
+            Ok(ip) => ip.is_loopback() || ip.is_unspecified() || ip == args.listen,
+            Err(_) => host == "localhost" || host.ends_with(".localhost"),
+        }
+    };
+    for p in proxies.drop_loops(is_self) {
+        eprintln!(
+            "roxy: ignoring upstream proxy {p}: it is roxy itself (set by the proxy \
+             environment variables of this shell?)"
+        );
+    }
+    Ok(proxies)
+}
+
+fn print_upstream(proxies: &upstream::Proxies) {
+    if proxies.is_empty() {
+        return;
+    }
+    let show = |p: &Option<upstream::ProxyUrl>| {
+        p.as_ref().map_or("direct".to_string(), ToString::to_string)
+    };
+    if proxies.http == proxies.https {
+        println!("  upstream proxy : {}", show(&proxies.http));
+    } else {
+        println!(
+            "  upstream proxy : http {}, https {}",
+            show(&proxies.http),
+            show(&proxies.https)
+        );
+    }
+    if !proxies.no_proxy().is_empty() {
+        println!("  no proxy for   : {}", proxies.no_proxy().join(","));
     }
 }
 

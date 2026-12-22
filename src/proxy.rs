@@ -22,6 +22,7 @@ use crate::http::{
     self, BodyKind, BoxIo, Conn, Prefixed, Request, Response, has_token, header, relay_body,
 };
 use crate::recorder::{BodyOptions, BodySink, Recorder, with_suffix};
+use crate::upstream::{self, Proxies};
 use crate::ws;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,6 +33,7 @@ pub struct Ctx {
     pub rec: Recorder,
     pub tls: TlsConnector,
     pub body_options: BodyOptions,
+    pub proxies: Proxies,
     pub verbose: bool,
 }
 
@@ -77,7 +79,7 @@ async fn serve_http(
     ctx: Arc<Ctx>,
     tunnel: Option<Target>,
 ) -> Result<()> {
-    let mut upstream: Option<(Target, Conn)> = None;
+    let mut upstream: Option<(Route, Conn)> = None;
     loop {
         let req = match client.read_request().await {
             Ok(Some(r)) => r,
@@ -219,9 +221,17 @@ async fn handle_connect(
     } else {
         // Unknown protocol: blind tunnel (not recorded beyond access.log).
         let started = Local::now();
-        let mut up = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await??;
-        up.write_all(&client.buf).await?;
-        let (a, b) = tokio::io::copy_bidirectional(&mut client.io, &mut up)
+        let up = match open_stream(&ctx, true, &host, port, false).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("roxy: cannot connect to {host}:{port}: {e:#}");
+                return Ok(());
+            }
+        };
+        let (mut up_io, leftover) = (up.io, up.buf);
+        up_io.write_all(&client.buf).await?;
+        client.io.write_all(&leftover).await?;
+        let (a, b) = tokio::io::copy_bidirectional(&mut client.io, &mut up_io)
             .await
             .unwrap_or((0, 0));
         ctx.rec.access(
@@ -237,6 +247,10 @@ async fn handle_connect(
     }
 }
 
+/// An upstream connection's target, and whether it goes to an HTTP proxy
+/// that gets absolute-form requests (instead of straight to the target).
+type Route = (Target, bool);
+
 fn looks_like_http(buf: &[u8]) -> bool {
     let word: Vec<u8> = buf
         .iter()
@@ -251,7 +265,7 @@ fn looks_like_http(buf: &[u8]) -> bool {
 /// connection can be kept alive.
 async fn exchange(
     client: &mut Conn,
-    upstream: &mut Option<(Target, Conn)>,
+    upstream: &mut Option<(Route, Conn)>,
     req: &Request,
     target: Target,
     path: String,
@@ -289,10 +303,9 @@ async fn exchange(
     // Rebuild the head in origin-form, without proxy-only headers.
     let expect_continue =
         header(&req.headers, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
-    let mut head = Vec::new();
-    write!(head, "{} {} HTTP/1.{}\r\n", req.method, path, req.version)?;
+    let mut fields = Vec::new();
     if host_hdr.is_none() {
-        write!(head, "Host: {}\r\n", target.authority())?;
+        write!(fields, "Host: {}\r\n", target.authority())?;
     }
     for (name, value) in &req.headers {
         let n = name.to_ascii_lowercase();
@@ -302,13 +315,42 @@ async fn exchange(
         {
             continue;
         }
-        head.extend_from_slice(name.as_bytes());
-        head.extend_from_slice(b": ");
-        head.extend_from_slice(value);
-        head.extend_from_slice(b"\r\n");
+        fields.extend_from_slice(name.as_bytes());
+        fields.extend_from_slice(b": ");
+        fields.extend_from_slice(value);
+        fields.extend_from_slice(b"\r\n");
     }
-    head.extend_from_slice(b"\r\n");
+    fields.extend_from_slice(b"\r\n");
+    let mut head = format!("{} {} HTTP/1.{}\r\n", req.method, path, req.version).into_bytes();
+    head.extend_from_slice(&fields);
+    // The recorded head is what the origin server gets, also when the
+    // request goes through an upstream proxy.
     write_file(&with_suffix(&base, ".req.head"), &head).await;
+
+    // Plain HTTP through an HTTP(S) proxy: absolute-form request to the
+    // proxy. Upgrades (WebSocket) go through a CONNECT tunnel instead.
+    let forward = if target.tls || header(&req.headers, "upgrade").is_some() {
+        None
+    } else {
+        ctx.proxies
+            .select(false, &target.host)
+            .filter(|p| p.is_http())
+    };
+    if let Some(p) = forward {
+        let mut wire = format!(
+            "{} http://{}{} HTTP/1.{}\r\n",
+            req.method,
+            target.authority(),
+            path,
+            req.version
+        );
+        if let Some(auth) = p.authorization() {
+            wire.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
+        head = wire.into_bytes();
+        head.extend_from_slice(&fields);
+    }
+    let route: Route = (target.clone(), forward.is_some());
 
     let req_kind = http::request_body_kind(req)?;
     if expect_continue && req_kind != BodyKind::Empty {
@@ -325,13 +367,13 @@ async fn exchange(
     let mut retried = false;
 
     let res: Response = loop {
-        if upstream.as_ref().is_some_and(|(t, _)| *t != target) {
+        if upstream.as_ref().is_some_and(|(r, _)| *r != route) {
             *upstream = None;
         }
         let fresh = upstream.is_none();
         if fresh {
-            match connect_upstream(ctx, &target).await {
-                Ok(c) => *upstream = Some((target.clone(), c)),
+            match connect_upstream(ctx, &target, route.1).await {
+                Ok(c) => *upstream = Some((route.clone(), c)),
                 Err(e) => {
                     let msg = format!(
                         "roxy: cannot connect to {}:{}: {e:#}\n",
@@ -490,19 +532,32 @@ async fn write_file(path: &std::path::Path, data: &[u8]) {
     }
 }
 
-async fn connect_upstream(ctx: &Ctx, t: &Target) -> Result<Conn> {
-    let tcp = timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((t.host.as_str(), t.port)),
-    )
-    .await
-    .map_err(|_| anyhow!("connect timed out"))??;
-    let _ = tcp.set_nodelay(true);
-    if !t.tls {
-        return Ok(Conn::new(Box::new(tcp)));
+/// Opens a byte stream to `host:port`, directly or through the upstream
+/// proxy chosen for it (`tls` selects https_proxy over http_proxy). With
+/// `forward` the connection ends at the HTTP proxy (absolute-form requests).
+async fn open_stream(ctx: &Ctx, tls: bool, host: &str, port: u16, forward: bool) -> Result<Conn> {
+    if let Some(p) = ctx.proxies.select(tls, host) {
+        return upstream::open(p, &ctx.tls, host, port, !forward).await;
     }
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| anyhow!("connect timed out"))??;
+    let _ = tcp.set_nodelay(true);
+    Ok(Conn::new(Box::new(tcp)))
+}
+
+async fn connect_upstream(ctx: &Ctx, t: &Target, forward: bool) -> Result<Conn> {
+    let conn = open_stream(ctx, t.tls, &t.host, t.port, forward).await?;
+    if !t.tls {
+        return Ok(conn);
+    }
+    let io: BoxIo = if conn.buf.is_empty() {
+        conn.io
+    } else {
+        Box::new(Prefixed::new(conn.buf.freeze(), conn.io))
+    };
     let name = ServerName::try_from(t.sni.clone())?;
-    let tls = timeout(CONNECT_TIMEOUT, ctx.tls.connect(name, tcp))
+    let tls = timeout(CONNECT_TIMEOUT, ctx.tls.connect(name, io))
         .await
         .map_err(|_| anyhow!("TLS handshake timed out"))?
         .map_err(|e| anyhow!("TLS handshake failed: {e} (use --insecure to skip verification)"))?;

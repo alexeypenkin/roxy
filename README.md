@@ -85,12 +85,48 @@ log/<client_ip>/<YYYYMMDD_HHMM>/                  one folder per roxy start
     --log-dir <DIR>      default ./log
     --max-path-len <N>   default 120
     --multipart-max-mb <MB>  split multipart bodies up to this size (default 20)
--k, --insecure           don't verify upstream certificates
+-k, --insecure           don't verify upstream (and upstream proxy) certificates
+    --upstream-proxy <URL>   send all upstream traffic through this proxy
+    --upstream-no-proxy <LIST>  hosts to reach directly (overrides no_proxy)
+    --no-upstream-proxy      ignore the proxy environment variables
     --raw-bodies         keep bodies content-encoded
     --show-trust         print trust-store instructions again
 -q, --quiet              don't echo access log lines to stdout
 -v, --verbose            print connection errors
 ```
+
+## Upstream proxy
+
+roxy itself can connect to servers through another proxy. It reads the
+environment the way curl does:
+
+* `http_proxy`: proxy for plain HTTP/WS. Only lowercase: curl ignores
+  `HTTP_PROXY` (a CGI server may set it from a request header), and so does roxy.
+* `https_proxy` or `HTTPS_PROXY`: proxy for HTTPS/WSS (and other CONNECT tunnels).
+* `all_proxy` or `ALL_PROXY`: used when the variable for the scheme is unset.
+* `no_proxy` or `NO_PROXY`: comma-separated hosts to reach directly. `*`
+  matches everything. A name matches itself and its subdomains (a leading dot
+  is optional). IP addresses match exactly or by CIDR (`10.0.0.0/8`). Port
+  numbers in entries are not supported.
+* Lowercase names take precedence; empty values count as unset.
+
+Proxy URLs: `[scheme://][user[:password]@]host[:port]`. Supported schemes:
+`http` (the default), `https` (TLS to the proxy), `socks4`, `socks4a`, `socks5`
+and `socks5h`. With `socks4` and `socks5`, roxy resolves host names itself;
+with `socks4a` and `socks5h`, the proxy resolves them. The default port is
+1080, or 443 for `https`, as in curl. Percent-encoded credentials are used for
+`Proxy-Authorization: Basic` with HTTP proxies and for user name/password
+authentication with SOCKS5.
+
+Plain HTTP requests go to an HTTP proxy in absolute form. HTTPS, and WebSocket
+upgrades, go through a `CONNECT` tunnel, with the TLS end to end between roxy
+and the server. `.req.head` always records the request as the origin server
+receives it, without `Proxy-Authorization`.
+
+If a proxy variable points at roxy itself (for example when roxy is started
+from a shell where its own `export http_proxy=...` lines were run), roxy
+ignores it and prints a warning instead of looping. `--upstream-proxy`
+replaces the variables. `--no-upstream-proxy` ignores them.
 
 ## Limitations
 
