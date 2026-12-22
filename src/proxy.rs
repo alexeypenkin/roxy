@@ -410,11 +410,12 @@ async fn exchange(
         let ws_log = has_token(&res.headers, "upgrade", "websocket").then(|| {
             let deflate = header(&res.headers, "sec-websocket-extensions")
                 .is_some_and(|v| v.to_ascii_lowercase().contains("permessage-deflate"));
-            (
-                with_suffix(&base, ".req.body.txt"),
-                with_suffix(&base, &format!("{res_kind_name}.body.txt")),
+            ws::WsLog {
+                base: base.clone(),
+                req_kind: ".req.body".to_string(),
+                res_kind: format!("{res_kind_name}.body"),
                 deflate,
-            )
+            }
         });
         ws::relay(client, &mut up, ws_log).await;
         return Ok(false);

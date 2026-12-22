@@ -1,31 +1,56 @@
-//! WebSocket relaying with frame decoding for the logs.
+//! WebSocket relaying with per-message recording.
 //!
-//! Bytes are forwarded unchanged; a copy is parsed into frames/messages and
-//! appended to `<base>.req.body.txt` (client -> server) and `<base>.res.body.txt`
-//! (server -> client).
+//! Bytes are forwarded unchanged; a copy is parsed into frames and every
+//! complete data message is written to its own file, numbered with one
+//! counter shared by both directions:
+//! `<base>.req.body.001.json` (client -> server),
+//! `<base>.res.101.body.002.pb` (server -> client), ...
+//! Control frames (ping, pong, close) are not recorded.
 
-use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
-use chrono::Local;
 use flate2::{Decompress, FlushDecompress, Status};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::http::Conn;
+use crate::recorder::with_suffix;
+use crate::sniff;
 
 const MAX_MESSAGE: usize = 64 << 20;
+/// Messages recorded per connection (both directions together).
+const MAX_MESSAGES: usize = 999;
+
+/// What to record for a WebSocket connection.
+pub struct WsLog {
+    pub base: PathBuf,
+    /// File name part for client -> server messages, e.g. `.req.body`.
+    pub req_kind: String,
+    /// File name part for server -> client messages, e.g. `.res.101.body`.
+    pub res_kind: String,
+    /// permessage-deflate was negotiated.
+    pub deflate: bool,
+}
 
 /// Relays an upgraded connection until either side closes.
-/// When `log` is `Some((req_path, res_path, deflate))`, WebSocket frames are logged.
-pub async fn relay(client: &mut Conn, upstream: &mut Conn, log: Option<(PathBuf, PathBuf, bool)>) {
+/// With `log`, WebSocket messages are recorded.
+pub async fn relay(client: &mut Conn, upstream: &mut Conn, log: Option<WsLog>) {
     let (c_log, s_log) = match log {
-        Some((req, res, deflate)) => (
-            Some(FrameLog::new(req, deflate)),
-            Some(FrameLog::new(res, deflate)),
-        ),
+        Some(l) => {
+            let counter = Arc::new(AtomicUsize::new(0));
+            (
+                Some(Recorder::new(
+                    &l.base,
+                    &l.req_kind,
+                    l.deflate,
+                    counter.clone(),
+                )),
+                Some(Recorder::new(&l.base, &l.res_kind, l.deflate, counter)),
+            )
+        }
         None => (None, None),
     };
     let c_left = client.buf.split();
@@ -43,7 +68,7 @@ pub async fn relay(client: &mut Conn, upstream: &mut Conn, log: Option<(PathBuf,
     }
 }
 
-async fn pump<R, W>(r: &mut R, w: &mut W, leftover: BytesMut, mut log: Option<FrameLog>)
+async fn pump<R, W>(r: &mut R, w: &mut W, leftover: BytesMut, mut log: Option<Recorder>)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -73,9 +98,11 @@ where
     let _ = w.shutdown().await;
 }
 
-struct FrameLog {
-    path: PathBuf,
-    file: Option<File>,
+/// Parses one direction of a WebSocket stream and writes each message.
+struct Recorder {
+    base: PathBuf,
+    kind: String,
+    counter: Arc<AtomicUsize>,
     disabled: bool,
     deflate: bool,
     inflater: Option<Decompress>,
@@ -85,11 +112,12 @@ struct FrameLog {
     msg_compressed: bool,
 }
 
-impl FrameLog {
-    fn new(path: PathBuf, deflate: bool) -> Self {
+impl Recorder {
+    fn new(base: &Path, kind: &str, deflate: bool, counter: Arc<AtomicUsize>) -> Self {
         Self {
-            path,
-            file: None,
+            base: base.to_path_buf(),
+            kind: kind.to_string(),
+            counter,
             disabled: false,
             deflate,
             inflater: None,
@@ -108,6 +136,7 @@ impl FrameLog {
         while let Some(consumed) = self.parse_one() {
             self.buf.drain(..consumed);
             if self.disabled {
+                self.buf = Vec::new();
                 return;
             }
         }
@@ -142,10 +171,7 @@ impl FrameLog {
             n => n as u64,
         };
         if len > MAX_MESSAGE as u64 {
-            self.note(&format!(
-                "frame of {len} bytes is too large, frame logging stopped"
-            ));
-            self.disabled = true;
+            self.stop(&format!("a {len}-byte frame is too large"));
             return Some(0);
         }
         let mask = if masked {
@@ -175,8 +201,7 @@ impl FrameLog {
 
     fn frame(&mut self, fin: bool, rsv1: bool, opcode: u8, payload: Vec<u8>) {
         if opcode >= 8 {
-            self.entry(opcode, &payload, false);
-            return;
+            return; // control frame: not recorded
         }
         if opcode != 0 {
             self.msg = payload;
@@ -184,25 +209,20 @@ impl FrameLog {
             self.msg_compressed = rsv1 && self.deflate;
         } else {
             if self.msg.len() + payload.len() > MAX_MESSAGE {
-                self.note("message too large, frame logging stopped");
-                self.disabled = true;
+                self.stop("a message is too large");
                 return;
             }
             self.msg.extend_from_slice(&payload);
         }
         if fin {
             let msg = std::mem::take(&mut self.msg);
-            if self.msg_compressed {
-                match self.inflate(&msg) {
-                    Some(plain) => self.entry(self.msg_opcode, &plain, true),
-                    None => {
-                        self.note("permessage-deflate decoding failed; raw payload follows");
-                        self.entry(self.msg_opcode, &msg, false);
-                    }
-                }
+            let data = if self.msg_compressed {
+                // If inflating fails, record the raw payload.
+                self.inflate(&msg).unwrap_or(msg)
             } else {
-                self.entry(self.msg_opcode, &msg, false);
-            }
+                msg
+            };
+            self.write(self.msg_opcode, &data);
         }
     }
 
@@ -235,99 +255,36 @@ impl FrameLog {
         Some(out)
     }
 
-    fn entry(&mut self, opcode: u8, payload: &[u8], inflated: bool) {
-        let kind = match opcode {
-            1 => "TEXT",
-            2 => "BINARY",
-            8 => "CLOSE",
-            9 => "PING",
-            10 => "PONG",
-            _ => "OPCODE",
-        };
-        let mut s = format!(
-            "--- {} {kind}{} {} bytes{} ---\n",
-            Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
-            if kind == "OPCODE" {
-                format!("({opcode})")
-            } else {
-                String::new()
-            },
-            payload.len(),
-            if inflated { " (inflated)" } else { "" },
-        );
-        let mut body: Vec<u8> = Vec::new();
-        match opcode {
-            1 => body.extend_from_slice(payload),
-            8 if payload.len() >= 2 => {
-                let code = u16::from_be_bytes([payload[0], payload[1]]);
-                body.extend_from_slice(
-                    format!(
-                        "code={code} reason={}",
-                        String::from_utf8_lossy(&payload[2..])
-                    )
-                    .as_bytes(),
+    fn write(&mut self, opcode: u8, data: &[u8]) {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > MAX_MESSAGES {
+            if n == MAX_MESSAGES + 1 {
+                eprintln!(
+                    "roxy: {}: more than {MAX_MESSAGES} WebSocket messages, not recording the rest",
+                    self.base.display()
                 );
             }
-            8..=10 if payload.iter().all(|b| !b.is_ascii_control()) => {
-                body.extend_from_slice(payload)
-            }
-            _ => body.extend_from_slice(hexdump(payload).as_bytes()),
-        }
-        if !body.is_empty() && !body.ends_with(b"\n") {
-            body.push(b'\n');
-        }
-        body.push(b'\n');
-        let mut out = std::mem::take(&mut s).into_bytes();
-        out.extend_from_slice(&body);
-        self.write(&out);
-    }
-
-    fn note(&mut self, msg: &str) {
-        self.write(format!("--- roxy: {msg} ---\n\n").as_bytes());
-    }
-
-    fn write(&mut self, data: &[u8]) {
-        if self.file.is_none() {
-            match File::create(&self.path) {
-                Ok(f) => self.file = Some(f),
-                Err(e) => {
-                    eprintln!("roxy: cannot write {}: {e}", self.path.display());
-                    self.disabled = true;
-                    return;
-                }
-            }
-        }
-        if let Err(e) = self.file.as_mut().unwrap().write_all(data) {
-            eprintln!("roxy: cannot write {}: {e}", self.path.display());
             self.disabled = true;
+            return;
+        }
+        let ext = if opcode == 1 {
+            sniff::text(data, true).unwrap_or("txt")
+        } else {
+            sniff::sniff(data, true).unwrap_or("bin")
+        };
+        let path = with_suffix(&self.base, &format!("{}.{n:03}.{ext}", self.kind));
+        if let Err(e) = std::fs::write(&path, data) {
+            eprintln!("roxy: cannot write {}: {e}", path.display());
         }
     }
-}
 
-fn hexdump(data: &[u8]) -> String {
-    let mut s = String::new();
-    for (i, chunk) in data.chunks(16).enumerate() {
-        s.push_str(&format!("{:08x}  ", i * 16));
-        for j in 0..16 {
-            match chunk.get(j) {
-                Some(b) => s.push_str(&format!("{b:02x} ")),
-                None => s.push_str("   "),
-            }
-            if j == 7 {
-                s.push(' ');
-            }
-        }
-        s.push_str(" |");
-        s.extend(chunk.iter().map(|&b| {
-            if b.is_ascii_graphic() || b == b' ' {
-                b as char
-            } else {
-                '.'
-            }
-        }));
-        s.push_str("|\n");
+    fn stop(&mut self, why: &str) {
+        eprintln!(
+            "roxy: {}: {why}, not recording further WebSocket messages",
+            self.base.display()
+        );
+        self.disabled = true;
     }
-    s
 }
 
 #[cfg(test)]
@@ -335,30 +292,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_masked_fragmented_and_deflated_frames() {
+    fn records_each_message_with_shared_numbering() {
         let dir = std::env::temp_dir().join(format!("roxy-ws-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("x.req.body");
-        let mut log = FrameLog::new(path.clone(), true);
+        let base = dir.join("x");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut c2s = Recorder::new(&base, ".req.body", true, counter.clone());
+        let mut s2c = Recorder::new(&base, ".res.101.body", true, counter);
 
         // Masked text "Hello" (RFC 6455 example), split across feeds.
         let frame = [
             0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58,
         ];
-        log.feed(&frame[..3]);
-        log.feed(&frame[3..]);
-        // Fragmented unmasked "Hel" + "lo".
-        log.feed(&[0x01, 0x03, b'H', b'e', b'l', 0x80, 0x02, b'l', b'o']);
-        // permessage-deflate "Hello" (RFC 7692 example).
-        log.feed(&[0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]);
-        // Ping.
-        log.feed(&[0x89, 0x02, b'h', b'i']);
-        drop(log);
+        c2s.feed(&frame[..3]);
+        c2s.feed(&frame[3..]);
+        // Server: fragmented JSON text {"a":1}, with a ping in between.
+        s2c.feed(&[0x01, 0x03, b'{', b'"', b'a']);
+        s2c.feed(&[0x89, 0x02, b'h', b'i']);
+        s2c.feed(&[0x80, 0x04, b'"', b':', b'1', b'}']);
+        // Client: permessage-deflate "Hello" (RFC 7692 example).
+        c2s.feed(&[0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]);
+        // Server: binary protobuf (field 1 = 150, field 2 = "testing").
+        let mut pb = vec![0x82, 0x0c, 0x08, 0x96, 0x01, 0x12, 0x07];
+        pb.extend_from_slice(b"testing");
+        s2c.feed(&pb);
+        // Server: unrecognisable binary.
+        s2c.feed(&[0x82, 0x03, 0x00, 0xff, 0xfe]);
 
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.matches("\nHello\n").count(), 3, "{text}");
-        assert!(text.contains("(inflated)"));
-        assert!(text.contains("PING 2 bytes"));
+        let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        assert_eq!(read("x.req.body.001.txt"), b"Hello");
+        assert_eq!(read("x.res.101.body.002.json"), b"{\"a\":1}");
+        assert_eq!(read("x.req.body.003.txt"), b"Hello");
+        assert_eq!(read("x.res.101.body.004.pb"), &pb[2..]);
+        assert_eq!(read("x.res.101.body.005.bin"), b"\x00\xff\xfe");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
         std::fs::remove_dir_all(dir).ok();
     }
 }

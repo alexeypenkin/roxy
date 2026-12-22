@@ -79,6 +79,16 @@ pub fn extension_for(content_type: &str) -> Option<&'static str> {
     mime.starts_with("text/").then_some("txt")
 }
 
+/// `application/octet-stream`: says nothing about the content.
+pub fn is_generic(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/octet-stream")
+}
+
 /// Extension for a body left in its `Content-Encoding` (one coding).
 pub fn encoding_extension(coding: &str) -> String {
     match coding {

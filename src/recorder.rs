@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Local};
 use tokio::io::AsyncWriteExt;
 
-use crate::{mime, multipart};
+use crate::{mime, multipart, sniff};
 
 /// Most filesystems cap a file name at 255 bytes.
 const MAX_FILE_NAME: usize = 255;
@@ -182,6 +182,7 @@ pub struct BodySink {
     kind: String,
     content_type: Option<String>,
     suffix: String,
+    sniff: bool,
     path: PathBuf,
     file: Option<tokio::io::BufWriter<tokio::fs::File>>,
     failed: bool,
@@ -190,16 +191,20 @@ pub struct BodySink {
 impl BodySink {
     pub fn new(base: &Path, kind: &str, content_type: Option<&str>) -> Self {
         let mut suffix = kind.to_string();
-        if let Some(ext) = content_type.and_then(mime::extension_for) {
+        let ext = content_type.and_then(mime::extension_for);
+        if let Some(ext) = ext {
             suffix.push('.');
             suffix.push_str(ext);
         }
+        // No useful Content-Type: guess from the content once complete.
+        let sniff = ext.is_none() || content_type.is_some_and(mime::is_generic);
         let path = with_suffix(base, &suffix);
         Self {
             base: base.to_path_buf(),
             kind: kind.to_string(),
             content_type: content_type.map(str::to_string),
             suffix,
+            sniff,
             path,
             file: None,
             failed: false,
@@ -243,7 +248,7 @@ impl BodySink {
         drop(f);
         let codings = parse_codings(content_encoding.unwrap_or(""));
         let boundary = self.content_type.as_deref().and_then(multipart::boundary);
-        if codings.is_empty() && boundary.is_none() {
+        if codings.is_empty() && boundary.is_none() && !self.sniff {
             return;
         }
         let exts: String = codings
@@ -251,13 +256,23 @@ impl BodySink {
             .map(|c| format!(".{}", mime::encoding_extension(c)))
             .collect();
         let encoded = with_suffix(&self.base, &format!("{}{exts}", self.suffix));
-        let (path, base, kind) = (self.path.clone(), self.base.clone(), self.kind.clone());
+        let (mut path, base, kind) = (self.path.clone(), self.base.clone(), self.kind.clone());
+        let sniff = self.sniff;
         let _ = tokio::task::spawn_blocking(move || {
             if !codings.is_empty() && !(opts.decode && decode_file(&path, &codings)) {
                 if let Err(e) = fs::rename(&path, &encoded) {
                     eprintln!("roxy: cannot rename {}: {e}", path.display());
                 }
                 return;
+            }
+            if sniff && let Some(ext) = sniff_file(&path) {
+                let sniffed = with_suffix(&base, &format!("{kind}.{ext}"));
+                if sniffed != path {
+                    match fs::rename(&path, &sniffed) {
+                        Ok(()) => path = sniffed,
+                        Err(e) => eprintln!("roxy: cannot rename {}: {e}", path.display()),
+                    }
+                }
             }
             if let Some(boundary) = boundary
                 && fs::metadata(&path).is_ok_and(|m| m.len() <= opts.multipart_max)
@@ -267,6 +282,16 @@ impl BodySink {
         })
         .await;
     }
+}
+
+/// Guesses the extension of a (decoded) body file from its content.
+fn sniff_file(path: &Path) -> Option<&'static str> {
+    const SNIFF_MAX: u64 = 16 << 20;
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut data = Vec::new();
+    file.take(SNIFF_MAX).read_to_end(&mut data).ok()?;
+    sniff::sniff(&data, len <= SNIFF_MAX)
 }
 
 /// Content codings in the order they were applied, without `identity`.

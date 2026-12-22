@@ -24,6 +24,7 @@ log/<client_ip>/<YYYYMMDD_HHMM>/                  one folder per roxy start
     0001_<host>_<port>_<method>_<path>.res.<code>.head           response status + headers (exact bytes, incl. 1xx)
     0001_<host>_<port>_<method>_<path>.res.<code>.body[.<ext>]   response body
     0001_..._.req.body.001[.<field>][.<ext>]                     multipart parts (also .res.<code>.body.NNN)
+    0001_..._.req.body.001.<ext>, 0001_..._.res.101.body.002.<ext>  WebSocket messages
 ```
 
 * Example: `0003_api.example.com_443_DELETE_users-42.res.404.body.json`.
@@ -38,8 +39,14 @@ log/<client_ip>/<YYYYMMDD_HHMM>/                  one folder per roxy start
 * `<ext>` comes from the body's `Content-Type`, using Apache httpd's
   [`mime.types`](assets/mime.types) plus a few overrides for common web types
   (see `src/mime.rs`), e.g. `.res.200.body.json`, `.res.200.body.xlsx`, `.res.200.body.jpg`.
-  `+json`/`+xml` types get `.json`/`.xml`, other `text/*` types get `.txt`, and
-  unknown or missing types get no extension.
+  `+json`/`+xml` types get `.json`/`.xml`, and other `text/*` types get `.txt`.
+* If the `Content-Type` is missing, unknown or `application/octet-stream`, roxy
+  guesses the extension from the content (`src/sniff.rs`):
+  1. file signatures: png, jpg, gif, webp, pdf, zip (xlsx/docx/pptx/epub), gz,
+     zst, wasm, woff2, mp4, ...;
+  2. text: json (only if it parses), xml, svg, html, else txt;
+  3. protobuf: binary that parses completely as protobuf wire format → `.pb`.
+  If nothing matches there is no extension (`.bin` for octet-stream).
 * Body files are only created when there is a body. Chunked framing is removed,
   and `gzip`/`deflate`/`br` content encoding is decoded unless `--raw-bodies` is set.
   A body left encoded (because of `--raw-bodies`, or a coding roxy can't decode
@@ -52,14 +59,21 @@ log/<client_ip>/<YYYYMMDD_HHMM>/                  one folder per roxy start
   * `<field>` is the form field name: characters outside `[A-Za-z0-9]` become
     `-`, cut to 20 characters.
   * `<ext>` comes from the part's `Content-Type`. If the type is missing or
-    `application/octet-stream`, the extension of the uploaded file name is
-    used. Otherwise there is no extension.
+    `application/octet-stream`, roxy uses the extension of the uploaded file
+    name, or else guesses from the content as above.
   * Splitting happens after decompression and only for bodies up to
     `--multipart-max-mb` (default 20 MB). Bigger bodies are recorded whole
     but not split.
-* For WebSockets, `.req.body.txt` holds client→server messages and `.res.101.body.txt` holds
-  server→client messages. Each message has a timestamp and its type. Binary
-  messages are shown as a hexdump. `permessage-deflate` is decompressed.
+* WebSocket messages are written one per file: `.req.body.NNN.<ext>` for
+  client→server and `.res.101.body.NNN.<ext>` for server→client. One counter
+  is shared by both directions, so the numbers show the order of the
+  conversation.
+  * Up to 999 messages per connection are recorded; roxy prints a warning
+    when it stops.
+  * Fragmented messages are joined, and `permessage-deflate` is decompressed.
+  * Ping, pong and close frames are not recorded.
+  * `<ext>`: text messages get json/xml/html/txt; binary messages are guessed
+    as above, else `.bin`.
 * Sequence numbers are counted per client IP within a session.
 
 ## Options

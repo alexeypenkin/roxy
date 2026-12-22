@@ -7,6 +7,7 @@ mod mime;
 mod multipart;
 mod proxy;
 mod recorder;
+mod sniff;
 mod ws;
 
 use std::net::{IpAddr, SocketAddr};

@@ -8,8 +8,8 @@ use std::path::Path;
 use base64::Engine;
 use memchr::memmem;
 
-use crate::mime;
 use crate::recorder::with_suffix;
+use crate::{mime, sniff};
 
 const MAX_DEPTH: usize = 4;
 const MAX_PARTS: usize = 1000;
@@ -85,7 +85,7 @@ fn write_parts(data: &[u8], boundary: &str, base: &Path, prefix: &str, depth: us
             suffix.push_str(&name);
         }
         let filename = param("filename").or_else(|| param("filename*"));
-        if let Some(ext) = part_extension(content_type, filename) {
+        if let Some(ext) = part_extension(content_type, filename, &body) {
             suffix.push('.');
             suffix.push_str(&ext);
         }
@@ -98,14 +98,12 @@ fn write_parts(data: &[u8], boundary: &str, base: &Path, prefix: &str, depth: us
 
 /// Extension from the part's Content-Type; for a missing or generic
 /// (`application/octet-stream`) type, from the uploaded file name instead.
-fn part_extension(content_type: Option<&str>, filename: Option<&str>) -> Option<String> {
-    let generic = content_type.is_none_or(|ct| {
-        ct.split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("application/octet-stream")
-    });
+fn part_extension(
+    content_type: Option<&str>,
+    filename: Option<&str>,
+    body: &[u8],
+) -> Option<String> {
+    let generic = content_type.is_none_or(mime::is_generic);
     if !generic && let Some(ext) = content_type.and_then(mime::extension_for) {
         return Some(ext.to_string());
     }
@@ -116,8 +114,8 @@ fn part_extension(content_type: Option<&str>, filename: Option<&str>) -> Option<
     {
         return Some(ext.to_ascii_lowercase());
     }
-    content_type
-        .and_then(mime::extension_for)
+    sniff::sniff(body, true)
+        .or_else(|| content_type.and_then(mime::extension_for))
         .map(str::to_string)
 }
 
@@ -298,7 +296,7 @@ mod tests {
         split_file(&path, "XX", &dir.join("b"), ".req.body");
 
         let read = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
-        assert_eq!(read("b.req.body.001.title"), "hello");
+        assert_eq!(read("b.req.body.001.title.txt"), "hello");
         assert_eq!(read("b.req.body.002.attachment-file--1.xlsx"), "PK\x03\x04");
         assert_eq!(read("b.req.body.003.json"), "{\"a\":1}");
         assert_eq!(read("b.req.body.004.001.html"), "<p>x</p>");
