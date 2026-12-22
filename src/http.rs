@@ -45,13 +45,19 @@ pub fn header<'a>(h: &'a Headers, name: &str) -> Option<&'a str> {
 
 /// True if any `name` header contains `token` in its comma-separated list.
 pub fn has_token(h: &Headers, name: &str, token: &str) -> bool {
-    h.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).any(|(_, v)| {
-        String::from_utf8_lossy(v).split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
-    })
+    h.iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .any(|(_, v)| {
+            String::from_utf8_lossy(v)
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case(token))
+        })
 }
 
 fn own_headers(h: &[httparse::Header]) -> Headers {
-    h.iter().map(|h| (h.name.to_string(), h.value.to_vec())).collect()
+    h.iter()
+        .map(|h| (h.name.to_string(), h.value.to_vec()))
+        .collect()
 }
 
 fn bad_data<E: ToString>(e: E) -> io::Error {
@@ -59,7 +65,10 @@ fn bad_data<E: ToString>(e: E) -> io::Error {
 }
 
 fn unexpected_eof() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed in the middle of a message")
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "connection closed in the middle of a message",
+    )
 }
 
 /// A connection with a read buffer.
@@ -70,7 +79,10 @@ pub struct Conn {
 
 impl Conn {
     pub fn new(io: BoxIo) -> Self {
-        Self { io, buf: BytesMut::with_capacity(16 * 1024) }
+        Self {
+            io,
+            buf: BytesMut::with_capacity(16 * 1024),
+        }
     }
 
     pub async fn fill(&mut self) -> io::Result<usize> {
@@ -81,7 +93,11 @@ impl Conn {
     }
 
     async fn fill_or_eof(&mut self) -> io::Result<()> {
-        if self.fill().await? == 0 { Err(unexpected_eof()) } else { Ok(()) }
+        if self.fill().await? == 0 {
+            Err(unexpected_eof())
+        } else {
+            Ok(())
+        }
     }
 
     /// Reads a request head. `Ok(None)` on clean EOF between requests.
@@ -129,7 +145,12 @@ impl Conn {
                         let code = res.code.unwrap_or(0);
                         let headers = own_headers(res.headers);
                         let raw = self.buf.split_to(n).to_vec();
-                        return Ok(Some(Response { version, code, headers, raw }));
+                        return Ok(Some(Response {
+                            version,
+                            code,
+                            headers,
+                            raw,
+                        }));
                     }
                     httparse::Status::Partial if self.buf.len() > MAX_HEAD => {
                         return Err(bad_data("response head too large"));
@@ -138,7 +159,11 @@ impl Conn {
                 }
             }
             if self.fill().await? == 0 {
-                return if self.buf.is_empty() { Ok(None) } else { Err(unexpected_eof()) };
+                return if self.buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(unexpected_eof())
+                };
             }
         }
     }
@@ -188,7 +213,9 @@ pub enum BodyKind {
 }
 
 fn length_or_chunked(h: &Headers) -> io::Result<Option<BodyKind>> {
-    if h.iter().any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding")) {
+    if h.iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"))
+    {
         return if has_token(h, "transfer-encoding", "chunked") {
             Ok(Some(BodyKind::Chunked))
         } else {
@@ -198,8 +225,14 @@ fn length_or_chunked(h: &Headers) -> io::Result<Option<BodyKind>> {
     if let Some(cl) = header(h, "content-length") {
         // Tolerate "N, N" duplicates.
         let first = cl.split(',').next().unwrap_or("").trim();
-        let n: u64 = first.parse().map_err(|_| bad_data(format!("bad Content-Length {cl:?}")))?;
-        return Ok(Some(if n == 0 { BodyKind::Empty } else { BodyKind::Length(n) }));
+        let n: u64 = first
+            .parse()
+            .map_err(|_| bad_data(format!("bad Content-Length {cl:?}")))?;
+        return Ok(Some(if n == 0 {
+            BodyKind::Empty
+        } else {
+            BodyKind::Length(n)
+        }));
     }
     Ok(None)
 }

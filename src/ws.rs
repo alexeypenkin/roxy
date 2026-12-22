@@ -1,7 +1,7 @@
 //! WebSocket relaying with frame decoding for the logs.
 //!
 //! Bytes are forwarded unchanged; a copy is parsed into frames/messages and
-//! appended to `<base>.req.body` (client -> server) and `<base>.res.body`
+//! appended to `<base>.req.body.txt` (client -> server) and `<base>.res.body.txt`
 //! (server -> client).
 
 use std::fs::File;
@@ -22,9 +22,10 @@ const MAX_MESSAGE: usize = 64 << 20;
 /// When `log` is `Some((req_path, res_path, deflate))`, WebSocket frames are logged.
 pub async fn relay(client: &mut Conn, upstream: &mut Conn, log: Option<(PathBuf, PathBuf, bool)>) {
     let (c_log, s_log) = match log {
-        Some((req, res, deflate)) => {
-            (Some(FrameLog::new(req, deflate)), Some(FrameLog::new(res, deflate)))
-        }
+        Some((req, res, deflate)) => (
+            Some(FrameLog::new(req, deflate)),
+            Some(FrameLog::new(res, deflate)),
+        ),
         None => (None, None),
     };
     let c_left = client.buf.split();
@@ -141,7 +142,9 @@ impl FrameLog {
             n => n as u64,
         };
         if len > MAX_MESSAGE as u64 {
-            self.note(&format!("frame of {len} bytes is too large, frame logging stopped"));
+            self.note(&format!(
+                "frame of {len} bytes is too large, frame logging stopped"
+            ));
             self.disabled = true;
             return Some(0);
         }
@@ -161,7 +164,10 @@ impl FrameLog {
         }
         let mut payload = b[off..end].to_vec();
         if let Some(m) = mask {
-            payload.iter_mut().enumerate().for_each(|(i, x)| *x ^= m[i % 4]);
+            payload
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, x)| *x ^= m[i % 4]);
         }
         self.frame(fin, rsv1, opcode, payload);
         Some(end)
@@ -211,7 +217,9 @@ impl FrameLog {
                 out.reserve(64 * 1024);
             }
             let (in0, out0) = (inf.total_in(), out.len());
-            let status = inf.decompress_vec(&input[pos..], &mut out, FlushDecompress::Sync).ok()?;
+            let status = inf
+                .decompress_vec(&input[pos..], &mut out, FlushDecompress::Sync)
+                .ok()?;
             pos += (inf.total_in() - in0) as usize;
             if status == Status::StreamEnd || out.len() > MAX_MESSAGE {
                 break;
@@ -239,7 +247,11 @@ impl FrameLog {
         let mut s = format!(
             "--- {} {kind}{} {} bytes{} ---\n",
             Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
-            if kind == "OPCODE" { format!("({opcode})") } else { String::new() },
+            if kind == "OPCODE" {
+                format!("({opcode})")
+            } else {
+                String::new()
+            },
             payload.len(),
             if inflated { " (inflated)" } else { "" },
         );
@@ -249,8 +261,11 @@ impl FrameLog {
             8 if payload.len() >= 2 => {
                 let code = u16::from_be_bytes([payload[0], payload[1]]);
                 body.extend_from_slice(
-                    format!("code={code} reason={}", String::from_utf8_lossy(&payload[2..]))
-                        .as_bytes(),
+                    format!(
+                        "code={code} reason={}",
+                        String::from_utf8_lossy(&payload[2..])
+                    )
+                    .as_bytes(),
                 );
             }
             8..=10 if payload.iter().all(|b| !b.is_ascii_control()) => {
@@ -303,7 +318,13 @@ fn hexdump(data: &[u8]) -> String {
             }
         }
         s.push_str(" |");
-        s.extend(chunk.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }));
+        s.extend(chunk.iter().map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            }
+        }));
         s.push_str("|\n");
     }
     s
@@ -321,7 +342,9 @@ mod tests {
         let mut log = FrameLog::new(path.clone(), true);
 
         // Masked text "Hello" (RFC 6455 example), split across feeds.
-        let frame = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+        let frame = [
+            0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58,
+        ];
         log.feed(&frame[..3]);
         log.feed(&frame[3..]);
         // Fragmented unmasked "Hel" + "lo".

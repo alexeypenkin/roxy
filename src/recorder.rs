@@ -10,9 +10,12 @@ use std::sync::Mutex;
 use chrono::{DateTime, Local};
 use tokio::io::AsyncWriteExt;
 
+use crate::{mime, multipart};
+
 /// Most filesystems cap a file name at 255 bytes.
 const MAX_FILE_NAME: usize = 255;
-const LONGEST_SUFFIX: &str = ".req.head";
+const MAX_METHOD: usize = 16;
+const LONGEST_SUFFIX: &str = ".res.000.head";
 
 pub struct Recorder {
     log_dir: PathBuf,
@@ -27,8 +30,10 @@ impl Recorder {
     pub fn new(log_dir: &Path, session: String, max_path: usize, quiet: bool) -> io::Result<Self> {
         fs::create_dir_all(log_dir)?;
         let log_dir = log_dir.canonicalize()?;
-        let access =
-            OpenOptions::new().create(true).append(true).open(log_dir.join("access.log"))?;
+        let access = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("access.log"))?;
         Ok(Self {
             log_dir,
             session,
@@ -49,7 +54,15 @@ impl Recorder {
 
     /// Allocates the next sequence number for `ip` and returns the file path
     /// prefix (without the `.req.head` etc. suffix) for this exchange.
-    pub fn begin(&self, ip: IpAddr, host: &str, port: u16, path: &str) -> io::Result<PathBuf> {
+    /// File names: `NNNN_<host>_<port>_<method>_<path>`.
+    pub fn begin(
+        &self,
+        ip: IpAddr,
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+    ) -> io::Result<PathBuf> {
         let dir = self.log_dir.join(ip_dir(ip)).join(&self.session);
         fs::create_dir_all(&dir)?;
         let seq = {
@@ -58,8 +71,14 @@ impl Recorder {
             *e += 1;
             *e
         };
-        let prefix = format!("{seq:04}_{}_{port}_", escape(host, usize::MAX));
+        let prefix = format!(
+            "{seq:04}_{}_{port}_{}_",
+            escape_host(host),
+            escape(method, MAX_METHOD)
+        );
         let budget = MAX_FILE_NAME.saturating_sub(prefix.len() + LONGEST_SUFFIX.len());
+        // The leading '/' carries no information; "/" itself becomes empty.
+        let path = path.strip_prefix('/').unwrap_or(path);
         let name = format!("{prefix}{}", escape(path, self.max_path.min(budget)));
         Ok(dir.join(name))
     }
@@ -100,11 +119,24 @@ fn ip_dir(ip: IpAddr) -> String {
     ip.to_canonical().to_string().replace(':', "_")
 }
 
-/// Replaces every character outside `[A-Za-z0-9._]` with '-' and truncates.
+/// Replaces every character outside `[A-Za-z0-9]` with '-' and truncates.
 pub fn escape(s: &str, max: usize) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '-' })
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(max)
+        .collect()
+}
+
+/// Like [`escape`], but keeps '.' and '_' so host names stay readable.
+pub fn escape_host(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect()
 }
 
@@ -121,22 +153,56 @@ fn quote(s: &str) -> String {
     out
 }
 
+/// `base` + `suffix`; shortens the base name if needed so the file name
+/// stays within the filesystem limit (the suffix is always kept intact).
 pub fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
-    let mut s = base.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
+    let name = base.file_name().unwrap_or_default().to_string_lossy();
+    let keep = MAX_FILE_NAME.saturating_sub(suffix.len());
+    let mut cut = name.len().min(keep);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    base.with_file_name(format!("{}{suffix}", &name[..cut]))
 }
 
-/// Lazily-created file that receives a message body.
+/// Lazily-created file that receives a message body. Its name is
+/// `<base><kind>[.<ext>]`, the extension derived from the Content-Type.
+/// What to do with a recorded body once it is complete.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyOptions {
+    /// Undo gzip/deflate/br Content-Encoding.
+    pub decode: bool,
+    /// Split multipart bodies up to this size (bytes).
+    pub multipart_max: u64,
+}
+
 pub struct BodySink {
+    base: PathBuf,
+    kind: String,
+    content_type: Option<String>,
+    suffix: String,
     path: PathBuf,
     file: Option<tokio::io::BufWriter<tokio::fs::File>>,
     failed: bool,
 }
 
 impl BodySink {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path, file: None, failed: false }
+    pub fn new(base: &Path, kind: &str, content_type: Option<&str>) -> Self {
+        let mut suffix = kind.to_string();
+        if let Some(ext) = content_type.and_then(mime::extension_for) {
+            suffix.push('.');
+            suffix.push_str(ext);
+        }
+        let path = with_suffix(base, &suffix);
+        Self {
+            base: base.to_path_buf(),
+            kind: kind.to_string(),
+            content_type: content_type.map(str::to_string),
+            suffix,
+            path,
+            file: None,
+            failed: false,
+        }
     }
 
     pub async fn write(&mut self, data: &[u8]) {
@@ -160,33 +226,67 @@ impl BodySink {
         self.file = None;
     }
 
-    /// Flushes; returns the path if anything was written.
-    pub async fn finish(&mut self) -> Option<PathBuf> {
-        let mut f = self.file.take()?;
+    /// Flushes the file, then post-processes it:
+    /// * a Content-Encoding is decoded in place when `opts.decode` is set;
+    ///   otherwise (or if decoding fails) the coding extensions are appended
+    ///   instead, e.g. `.res.body.json.gz`;
+    /// * a decoded multipart body no larger than `opts.multipart_max` is also
+    ///   split into `.res.body.001[.<field>][.<ext>]` files.
+    pub async fn finish(&mut self, content_encoding: Option<&str>, opts: BodyOptions) {
+        let Some(mut f) = self.file.take() else {
+            return;
+        };
         if let Err(e) = f.flush().await {
-            self.fail(e);
-            return None;
+            return self.fail(e);
         }
-        Some(self.path.clone())
+        drop(f);
+        let codings = parse_codings(content_encoding.unwrap_or(""));
+        let boundary = self.content_type.as_deref().and_then(multipart::boundary);
+        if codings.is_empty() && boundary.is_none() {
+            return;
+        }
+        let exts: String = codings
+            .iter()
+            .map(|c| format!(".{}", mime::encoding_extension(c)))
+            .collect();
+        let encoded = with_suffix(&self.base, &format!("{}{exts}", self.suffix));
+        let (path, base, kind) = (self.path.clone(), self.base.clone(), self.kind.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            if !codings.is_empty() && !(opts.decode && decode_file(&path, &codings)) {
+                if let Err(e) = fs::rename(&path, &encoded) {
+                    eprintln!("roxy: cannot rename {}: {e}", path.display());
+                }
+                return;
+            }
+            if let Some(boundary) = boundary
+                && fs::metadata(&path).is_ok_and(|m| m.len() <= opts.multipart_max)
+            {
+                multipart::split_file(&path, &boundary, &base, &kind);
+            }
+        })
+        .await;
     }
 }
 
-/// Decodes a body file in place according to `Content-Encoding`.
-/// Leaves the file untouched if any encoding is unknown or decoding fails.
-pub fn decode_file(path: &Path, content_encoding: &str) {
-    let encs: Vec<String> = content_encoding
+/// Content codings in the order they were applied, without `identity`.
+fn parse_codings(content_encoding: &str) -> Vec<String> {
+    content_encoding
         .split(',')
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty() && e != "identity")
-        .collect();
-    if encs.is_empty() {
-        return;
-    }
-    let Ok(mut data) = fs::read(path) else { return };
-    for enc in encs.iter().rev() {
-        match decode(enc, &data) {
+        .collect()
+}
+
+/// Decodes a body file in place. Returns false (file untouched) if a coding
+/// is unknown or decoding fails.
+fn decode_file(path: &Path, codings: &[String]) -> bool {
+    let Ok(mut data) = fs::read(path) else {
+        return false;
+    };
+    for coding in codings.iter().rev() {
+        match decode(coding, &data) {
             Some(d) => data = d,
-            None => return,
+            None => return false,
         }
     }
     // Write-then-rename so readers never see a half-decoded file.
@@ -195,20 +295,27 @@ pub fn decode_file(path: &Path, content_encoding: &str) {
         eprintln!("roxy: cannot write {}: {e}", path.display());
         let _ = fs::remove_file(&tmp);
     }
+    true
 }
 
 fn decode(enc: &str, data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match enc {
-        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(data).read_to_end(&mut out).ok()?,
+        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(data)
+            .read_to_end(&mut out)
+            .ok()?,
         "deflate" => match flate2::read::ZlibDecoder::new(data).read_to_end(&mut out) {
             Ok(n) => n,
             Err(_) => {
                 out.clear();
-                flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).ok()?
+                flate2::read::DeflateDecoder::new(data)
+                    .read_to_end(&mut out)
+                    .ok()?
             }
         },
-        "br" => brotli::Decompressor::new(data, 4096).read_to_end(&mut out).ok()?,
+        "br" => brotli::Decompressor::new(data, 4096)
+            .read_to_end(&mut out)
+            .ok()?,
         _ => return None,
     };
     Some(out)
@@ -220,7 +327,12 @@ mod tests {
 
     #[test]
     fn escapes_and_truncates() {
-        assert_eq!(escape("/api/v1/users?id=5&x=a b", 200), "-api-v1-users-id-5-x-a-b");
+        assert_eq!(
+            escape("/api/v1/users.json?id=5&x=a_b", 200),
+            "-api-v1-users-json-id-5-x-a-b"
+        );
+        assert_eq!(escape_host("[::1]"), "---1-");
+        assert_eq!(escape_host("api.example.com"), "api.example.com");
         assert_eq!(escape(&"/a".repeat(300), 200).len(), 200);
     }
 
@@ -229,11 +341,50 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("roxy-test-{}", std::process::id()));
         let rec = Recorder::new(&dir, "s".into(), 200, true).unwrap();
         let host = "h".repeat(120);
-        let p = rec.begin("127.0.0.1".parse().unwrap(), &host, 443, &"/x".repeat(300)).unwrap();
-        let name = with_suffix(&p, ".req.head");
+        let p = rec
+            .begin(
+                "127.0.0.1".parse().unwrap(),
+                &host,
+                443,
+                "GET",
+                &"/x".repeat(300),
+            )
+            .unwrap();
+        let name = with_suffix(&p, ".res.200.head");
         assert!(name.file_name().unwrap().len() <= 255);
-        let p = rec.begin("127.0.0.1".parse().unwrap(), "example.com", 443, "/").unwrap();
-        assert!(p.ends_with("0002_example.com_443_-"));
+        let p = rec
+            .begin(
+                "127.0.0.1".parse().unwrap(),
+                "example.com",
+                443,
+                "POST",
+                "/a.b",
+            )
+            .unwrap();
+        assert!(p.ends_with("0002_example.com_443_POST_a-b"));
+        let p = rec
+            .begin("127.0.0.1".parse().unwrap(), "example.com", 443, "GET", "/")
+            .unwrap();
+        assert!(p.ends_with("0003_example.com_443_GET_"));
+        let p = rec
+            .begin(
+                "127.0.0.1".parse().unwrap(),
+                "example.com",
+                443,
+                "GET",
+                "/?q=1",
+            )
+            .unwrap();
+        assert!(p.ends_with("0004_example.com_443_GET_-q-1"));
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn suffix_survives_clamping() {
+        let base = Path::new("/x").join("a".repeat(250));
+        let p = with_suffix(&base, ".res.body.json.gz");
+        let name = p.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), 255);
+        assert!(name.ends_with("a.res.body.json.gz"));
     }
 }

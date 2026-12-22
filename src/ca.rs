@@ -87,7 +87,13 @@ impl CertAuthority {
         cert_path: PathBuf,
         der_path: PathBuf,
     ) -> Self {
-        Self { issuer, ca_der, cache: Mutex::new(HashMap::new()), cert_path, der_path }
+        Self {
+            issuer,
+            ca_der,
+            cache: Mutex::new(HashMap::new()),
+            cert_path,
+            der_path,
+        }
     }
 
     pub fn cert_pem(&self) -> Result<Vec<u8>> {
@@ -114,8 +120,10 @@ impl CertAuthority {
         dn.push(DnType::OrganizationName, "roxy");
         params.distinguished_name = dn;
         params.is_ca = IsCa::NoCa;
-        params.key_usages =
-            vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
         let now = OffsetDateTime::now_utc();

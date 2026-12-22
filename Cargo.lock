@@ -634,12 +634,14 @@ name = "roxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "brotli",
  "bytes",
  "chrono",
  "clap",
  "flate2",
  "httparse",
+ "memchr",
  "rcgen",
  "rustls",
  "rustls-native-certs",

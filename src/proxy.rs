@@ -21,7 +21,7 @@ use crate::ca::CertAuthority;
 use crate::http::{
     self, BodyKind, BoxIo, Conn, Prefixed, Request, Response, has_token, header, relay_body,
 };
-use crate::recorder::{BodySink, Recorder, decode_file, with_suffix};
+use crate::recorder::{BodyOptions, BodySink, Recorder, with_suffix};
 use crate::ws;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,7 +31,7 @@ pub struct Ctx {
     pub ca: CertAuthority,
     pub rec: Recorder,
     pub tls: TlsConnector,
-    pub decode_bodies: bool,
+    pub body_options: BodyOptions,
     pub verbose: bool,
 }
 
@@ -51,8 +51,16 @@ impl Target {
     }
 
     fn authority(&self) -> String {
-        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        if self.port == if self.tls { 443 } else { 80 } { host } else { format!("{host}:{}", self.port) }
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == if self.tls { 443 } else { 80 } {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
     }
 }
 
@@ -76,7 +84,8 @@ async fn serve_http(
             Ok(None) => return Ok(()),
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::InvalidData {
-                    let _ = respond(&mut client.io, 400, "Bad Request", &format!("roxy: {e}\n")).await;
+                    let _ =
+                        respond(&mut client.io, 400, "Bad Request", &format!("roxy: {e}\n")).await;
                 }
                 return Err(e.into());
             }
@@ -124,7 +133,11 @@ async fn serve_local(client: &mut Conn, req: &Request, ctx: &Ctx) -> Result<()> 
     write!(
         head,
         "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Disposition: attachment; filename=\"roxy-ca{}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        if ctype.contains("pem") { ".crt" } else { ".cer" },
+        if ctype.contains("pem") {
+            ".crt"
+        } else {
+            ".cer"
+        },
         body.len()
     )?;
     client.io.write_all(&head).await?;
@@ -133,12 +146,26 @@ async fn serve_local(client: &mut Conn, req: &Request, ctx: &Ctx) -> Result<()> 
     Ok(())
 }
 
-async fn handle_connect(mut client: Conn, req: Request, peer: SocketAddr, ctx: Arc<Ctx>) -> Result<()> {
+async fn handle_connect(
+    mut client: Conn,
+    req: Request,
+    peer: SocketAddr,
+    ctx: Arc<Ctx>,
+) -> Result<()> {
     let Some((host, port)) = parse_authority(&req.target, 443) else {
-        respond(&mut client.io, 400, "Bad Request", "roxy: bad CONNECT target\n").await?;
+        respond(
+            &mut client.io,
+            400,
+            "Bad Request",
+            "roxy: bad CONNECT target\n",
+        )
+        .await?;
         return Ok(());
     };
-    client.io.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    client
+        .io
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
     client.io.flush().await?;
 
     if client.buf.is_empty() && client.fill().await? == 0 {
@@ -174,17 +201,29 @@ async fn handle_connect(mut client: Conn, req: Request, peer: SocketAddr, ctx: A
             (Some(s), Ok(_)) => s.clone(),
             _ => host.clone(),
         };
-        let target = Target { tls: true, host, port, sni: upstream_name };
+        let target = Target {
+            tls: true,
+            host,
+            port,
+            sni: upstream_name,
+        };
         serve_http(Conn::new(Box::new(tls)), peer, ctx, Some(target)).await
     } else if looks_like_http(&client.buf) {
-        let target = Target { tls: false, sni: host.clone(), host, port };
+        let target = Target {
+            tls: false,
+            sni: host.clone(),
+            host,
+            port,
+        };
         serve_http(client, peer, ctx, Some(target)).await
     } else {
         // Unknown protocol: blind tunnel (not recorded beyond access.log).
         let started = Local::now();
         let mut up = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await??;
         up.write_all(&client.buf).await?;
-        let (a, b) = tokio::io::copy_bidirectional(&mut client.io, &mut up).await.unwrap_or((0, 0));
+        let (a, b) = tokio::io::copy_bidirectional(&mut client.io, &mut up)
+            .await
+            .unwrap_or((0, 0));
         ctx.rec.access(
             peer.ip(),
             started,
@@ -199,7 +238,12 @@ async fn handle_connect(mut client: Conn, req: Request, peer: SocketAddr, ctx: A
 }
 
 fn looks_like_http(buf: &[u8]) -> bool {
-    let word: Vec<u8> = buf.iter().take(16).take_while(|&&b| b != b' ').copied().collect();
+    let word: Vec<u8> = buf
+        .iter()
+        .take(16)
+        .take_while(|&&b| b != b' ')
+        .copied()
+        .collect();
     !word.is_empty() && word.iter().all(u8::is_ascii_uppercase)
 }
 
@@ -216,7 +260,9 @@ async fn exchange(
 ) -> Result<bool> {
     let started = Local::now();
     let ip = peer.ip();
-    let base = ctx.rec.begin(ip, &target.host, target.port, &path)?;
+    let base = ctx
+        .rec
+        .begin(ip, &target.host, target.port, &req.method, &path)?;
 
     let host_hdr = header(&req.headers, "host").map(str::to_string);
     let url = format!(
@@ -229,12 +275,20 @@ async fn exchange(
     let referer = header(&req.headers, "referer").map(str::to_string);
     let ua = header(&req.headers, "user-agent").map(str::to_string);
     let log = |status: u16, bytes: Option<u64>| {
-        ctx.rec.access(ip, started, &request_line, status, bytes, referer.as_deref(), ua.as_deref())
+        ctx.rec.access(
+            ip,
+            started,
+            &request_line,
+            status,
+            bytes,
+            referer.as_deref(),
+            ua.as_deref(),
+        )
     };
 
     // Rebuild the head in origin-form, without proxy-only headers.
-    let expect_continue = header(&req.headers, "expect")
-        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+    let expect_continue =
+        header(&req.headers, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
     let mut head = Vec::new();
     write!(head, "{} {} HTTP/1.{}\r\n", req.method, path, req.version)?;
     if host_hdr.is_none() {
@@ -242,7 +296,10 @@ async fn exchange(
     }
     for (name, value) in &req.headers {
         let n = name.to_ascii_lowercase();
-        if n == "proxy-connection" || n == "proxy-authorization" || (n == "expect" && expect_continue) {
+        if n == "proxy-connection"
+            || n == "proxy-authorization"
+            || (n == "expect" && expect_continue)
+        {
             continue;
         }
         head.extend_from_slice(name.as_bytes());
@@ -255,12 +312,16 @@ async fn exchange(
 
     let req_kind = http::request_body_kind(req)?;
     if expect_continue && req_kind != BodyKind::Empty {
-        client.io.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        client
+            .io
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await?;
         client.io.flush().await?;
     }
 
-    let mut req_sink = BodySink::new(with_suffix(&base, ".req.body"));
+    let mut req_sink = BodySink::new(&base, ".req.body", header(&req.headers, "content-type"));
     let mut res_head_log = Vec::new();
+    let mut last_code = 0u16;
     let mut retried = false;
 
     let res: Response = loop {
@@ -272,7 +333,10 @@ async fn exchange(
             match connect_upstream(ctx, &target).await {
                 Ok(c) => *upstream = Some((target.clone(), c)),
                 Err(e) => {
-                    let msg = format!("roxy: cannot connect to {}:{}: {e:#}\n", target.host, target.port);
+                    let msg = format!(
+                        "roxy: cannot connect to {}:{}: {e:#}\n",
+                        target.host, target.port
+                    );
                     return fail(client, &base, 502, "Bad Gateway", &msg, &log).await;
                 }
             }
@@ -285,8 +349,11 @@ async fn exchange(
             up.io.flush().await?;
             // Forward interim (1xx) responses, return the final one.
             loop {
-                let Some(r) = up.read_response().await? else { return Ok(None) };
+                let Some(r) = up.read_response().await? else {
+                    return Ok(None);
+                };
                 res_head_log.extend_from_slice(&r.raw);
+                last_code = r.code;
                 if (100..200).contains(&r.code) && r.code != 101 {
                     if !(r.code == 100 && expect_continue) {
                         client.io.write_all(&r.raw).await?;
@@ -315,7 +382,8 @@ async fn exchange(
             Err(e) => {
                 *upstream = None;
                 if !res_head_log.is_empty() {
-                    write_file(&with_suffix(&base, ".res.head"), &res_head_log).await;
+                    let name = format!(".res.{last_code}.head");
+                    write_file(&with_suffix(&base, &name), &res_head_log).await;
                     return Err(e.into());
                 }
                 let msg = format!("roxy: upstream error: {e}\n");
@@ -324,10 +392,15 @@ async fn exchange(
         }
     };
 
-    if let Some(p) = req_sink.finish().await {
-        maybe_decode(ctx, p, header(&req.headers, "content-encoding")).await;
-    }
-    write_file(&with_suffix(&base, ".res.head"), &res_head_log).await;
+    req_sink
+        .finish(header(&req.headers, "content-encoding"), ctx.body_options)
+        .await;
+    let res_kind_name = format!(".res.{}", res.code);
+    write_file(
+        &with_suffix(&base, &format!("{res_kind_name}.head")),
+        &res_head_log,
+    )
+    .await;
     client.io.write_all(&res.raw).await?;
 
     if res.code == 101 {
@@ -337,19 +410,27 @@ async fn exchange(
         let ws_log = has_token(&res.headers, "upgrade", "websocket").then(|| {
             let deflate = header(&res.headers, "sec-websocket-extensions")
                 .is_some_and(|v| v.to_ascii_lowercase().contains("permessage-deflate"));
-            (with_suffix(&base, ".req.body"), with_suffix(&base, ".res.body"), deflate)
+            (
+                with_suffix(&base, ".req.body.txt"),
+                with_suffix(&base, &format!("{res_kind_name}.body.txt")),
+                deflate,
+            )
         });
         ws::relay(client, &mut up, ws_log).await;
         return Ok(false);
     }
 
     let res_kind = http::response_body_kind(&req.method, &res)?;
-    let mut res_sink = BodySink::new(with_suffix(&base, ".res.body"));
+    let mut res_sink = BodySink::new(
+        &base,
+        &format!("{res_kind_name}.body"),
+        header(&res.headers, "content-type"),
+    );
     let up = &mut upstream.as_mut().unwrap().1;
     let relayed = relay_body(up, &mut client.io, res_kind, &mut res_sink).await;
-    if let Some(p) = res_sink.finish().await {
-        maybe_decode(ctx, p, header(&res.headers, "content-encoding")).await;
-    }
+    res_sink
+        .finish(header(&res.headers, "content-encoding"), ctx.body_options)
+        .await;
     let n = match relayed {
         Ok(n) => n,
         Err(e) => {
@@ -382,7 +463,7 @@ async fn fail(
 ) -> Result<bool> {
     eprint!("{msg}");
     let body = response_text(code, reason, msg);
-    write_file(&with_suffix(base, ".res.head"), &body).await;
+    write_file(&with_suffix(base, &format!(".res.{code}.head")), &body).await;
     let _ = client.io.write_all(&body).await;
     let _ = client.io.flush().await;
     log(code, Some(msg.len() as u64));
@@ -408,19 +489,13 @@ async fn write_file(path: &std::path::Path, data: &[u8]) {
     }
 }
 
-async fn maybe_decode(ctx: &Ctx, path: std::path::PathBuf, encoding: Option<&str>) {
-    if !ctx.decode_bodies {
-        return;
-    }
-    if let Some(enc) = encoding.map(str::to_string) {
-        let _ = tokio::task::spawn_blocking(move || decode_file(&path, &enc)).await;
-    }
-}
-
 async fn connect_upstream(ctx: &Ctx, t: &Target) -> Result<Conn> {
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((t.host.as_str(), t.port)))
-        .await
-        .map_err(|_| anyhow!("connect timed out"))??;
+    let tcp = timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect((t.host.as_str(), t.port)),
+    )
+    .await
+    .map_err(|_| anyhow!("connect timed out"))??;
     let _ = tcp.set_nodelay(true);
     if !t.tls {
         return Ok(Conn::new(Box::new(tcp)));
@@ -478,7 +553,15 @@ fn parse_absolute(target: &str) -> Option<(Target, String)> {
         p => p.to_string(),
     };
     let (host, port) = parse_authority(auth, if tls { 443 } else { 80 })?;
-    Some((Target { tls, sni: host.clone(), host, port }, path))
+    Some((
+        Target {
+            tls,
+            sni: host.clone(),
+            host,
+            port,
+        },
+        path,
+    ))
 }
 
 #[cfg(test)]
@@ -488,13 +571,28 @@ mod tests {
     #[test]
     fn parses_targets() {
         let (t, p) = parse_absolute("http://Example.com:8080/a/b?c=1#frag").unwrap();
-        assert_eq!((t.host.as_str(), t.port, t.tls, p.as_str()), ("example.com", 8080, false, "/a/b?c=1"));
+        assert_eq!(
+            (t.host.as_str(), t.port, t.tls, p.as_str()),
+            ("example.com", 8080, false, "/a/b?c=1")
+        );
         let (t, p) = parse_absolute("https://u:p@[::1]?x").unwrap();
-        assert_eq!((t.host.as_str(), t.port, t.tls, p.as_str()), ("::1", 443, true, "/?x"));
+        assert_eq!(
+            (t.host.as_str(), t.port, t.tls, p.as_str()),
+            ("::1", 443, true, "/?x")
+        );
         assert_eq!(t.authority(), "[::1]");
         assert!(parse_absolute("/relative").is_none());
-        assert_eq!(parse_authority("example.com:443", 1), Some(("example.com".into(), 443)));
-        assert_eq!(parse_authority("example.com", 443), Some(("example.com".into(), 443)));
-        assert_eq!(parse_authority("[2001:db8::1]:8443", 443), Some(("2001:db8::1".into(), 8443)));
+        assert_eq!(
+            parse_authority("example.com:443", 1),
+            Some(("example.com".into(), 443))
+        );
+        assert_eq!(
+            parse_authority("example.com", 443),
+            Some(("example.com".into(), 443))
+        );
+        assert_eq!(
+            parse_authority("[2001:db8::1]:8443", 443),
+            Some(("2001:db8::1".into(), 8443))
+        );
     }
 }

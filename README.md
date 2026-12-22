@@ -5,7 +5,7 @@ and records every exchange to disk.
 
 ```sh
 cargo build --release
-./target/release/roxy                 # listens on 127.0.0.1:8080
+./target/release/roxy                 # listens on 127.0.0.1:8883
 ./target/release/roxy -l 0.0.0.0 -p 3128 --log-dir /tmp/roxy-log
 ```
 
@@ -19,18 +19,44 @@ environment variables that make clients use the proxy.
 ```
 log/access.log                                    Apache "combined" format
 log/<client_ip>/<YYYYMMDD_HHMM>/                  one folder per roxy start
-    0001_<host>_<port>_<path>.req.head            request line + headers (as sent upstream)
-    0001_<host>_<port>_<path>.req.body            request body
-    0001_<host>_<port>_<path>.res.head            response status + headers (exact bytes, incl. 1xx)
-    0001_<host>_<port>_<path>.res.body            response body
+    0001_<host>_<port>_<method>_<path>.req.head                  request line + headers (as sent upstream)
+    0001_<host>_<port>_<method>_<path>.req.body[.<ext>]          request body
+    0001_<host>_<port>_<method>_<path>.res.<code>.head           response status + headers (exact bytes, incl. 1xx)
+    0001_<host>_<port>_<method>_<path>.res.<code>.body[.<ext>]   response body
+    0001_..._.req.body.001[.<field>][.<ext>]                     multipart parts (also .res.<code>.body.NNN)
 ```
 
-* `<path>` is the request path + query. Every character outside `[A-Za-z0-9._]`
-  becomes `-`, and it is cut to `--max-path-len` (default 200). If needed it is
+* Example: `0003_api.example.com_443_DELETE_users-42.res.404.body.json`.
+* `<code>` is the final response status (200, 404, ...; 101 for WebSockets,
+  502 when roxy could not reach the server).
+* `<path>` is the request path + query without the leading `/` (so it is empty
+  for `/`), and `<method>` the HTTP method. In both,
+  every character outside `[A-Za-z0-9]` becomes `-`. The host keeps its dots.
+  `<path>` is cut to `--max-path-len` characters (default 120). If needed it is
   cut further so the file name stays within the usual 255-byte filesystem limit.
+* `<ext>` comes from the body's `Content-Type`, using Apache httpd's
+  [`mime.types`](assets/mime.types) plus a few overrides for common web types
+  (see `src/mime.rs`), e.g. `.res.200.body.json`, `.res.200.body.xlsx`, `.res.200.body.jpg`.
+  `+json`/`+xml` types get `.json`/`.xml`, other `text/*` types get `.txt`, and
+  unknown or missing types get no extension.
 * Body files are only created when there is a body. Chunked framing is removed,
   and `gzip`/`deflate`/`br` content encoding is decoded unless `--raw-bodies` is set.
-* For WebSockets, `.req.body` holds client→server messages and `.res.body` holds
+  A body left encoded (because of `--raw-bodies`, or a coding roxy can't decode
+  such as `zstd`) gets the coding as an extra extension: `.res.200.body.json.gz`,
+  `.res.200.body.json.zst`.
+* Multipart bodies (`multipart/form-data` uploads, `multipart/byteranges`,
+  `multipart/mixed`, ...) are kept whole and are also split into one file per
+  part, numbered from `.001`. Nested multiparts become `.002.001`, and base64
+  parts are decoded.
+  * `<field>` is the form field name: characters outside `[A-Za-z0-9]` become
+    `-`, cut to 20 characters.
+  * `<ext>` comes from the part's `Content-Type`. If the type is missing or
+    `application/octet-stream`, the extension of the uploaded file name is
+    used. Otherwise there is no extension.
+  * Splitting happens after decompression and only for bodies up to
+    `--multipart-max-mb` (default 20 MB). Bigger bodies are recorded whole
+    but not split.
+* For WebSockets, `.req.body.txt` holds client→server messages and `.res.101.body.txt` holds
   server→client messages. Each message has a timestamp and its type. Binary
   messages are shown as a hexdump. `permessage-deflate` is decompressed.
 * Sequence numbers are counted per client IP within a session.
@@ -39,10 +65,11 @@ log/<client_ip>/<YYYYMMDD_HHMM>/                  one folder per roxy start
 
 ```
 -l, --listen <IP>        listen address (default 127.0.0.1)
--p, --port <PORT>        default 8080
+-p, --port <PORT>        default 8883
     --config-dir <DIR>   default ./config
     --log-dir <DIR>      default ./log
-    --max-path-len <N>   default 200
+    --max-path-len <N>   default 120
+    --multipart-max-mb <MB>  split multipart bodies up to this size (default 20)
 -k, --insecure           don't verify upstream certificates
     --raw-bodies         keep bodies content-encoded
     --show-trust         print trust-store instructions again

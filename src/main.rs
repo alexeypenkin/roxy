@@ -3,6 +3,8 @@
 mod ca;
 mod http;
 mod instructions;
+mod mime;
+mod multipart;
 mod proxy;
 mod recorder;
 mod ws;
@@ -25,14 +27,18 @@ use crate::proxy::Ctx;
 use crate::recorder::Recorder;
 
 #[derive(Parser, Debug)]
-#[command(name = "roxy", version, about = "Logging proxy for HTTP, HTTPS, WS and WSS traffic")]
+#[command(
+    name = "roxy",
+    version,
+    about = "Logging proxy for HTTP, HTTPS, WS and WSS traffic"
+)]
 struct Args {
     /// Address to listen on (use 0.0.0.0 or :: to accept remote clients)
     #[arg(short, long, default_value = "127.0.0.1")]
     listen: IpAddr,
 
     /// Port to listen on
-    #[arg(short, long, default_value_t = 8080)]
+    #[arg(short, long, default_value_t = 8883)]
     port: u16,
 
     /// Directory holding the CA certificate and key (created if missing)
@@ -44,8 +50,13 @@ struct Args {
     log_dir: PathBuf,
 
     /// Maximum length of the escaped request path in recorded file names
-    #[arg(long, default_value_t = 200)]
+    #[arg(long, default_value_t = 120)]
     max_path_len: usize,
+
+    /// Split multipart request/response bodies into per-part files when
+    /// the (decoded) body is at most this many megabytes
+    #[arg(long, default_value_t = 20, value_name = "MB")]
+    multipart_max_mb: u64,
 
     /// Do not verify upstream server certificates
     #[arg(short = 'k', long)]
@@ -81,7 +92,9 @@ async fn main() -> Result<()> {
         .with_context(|| format!("cannot initialise log dir {}", args.log_dir.display()))?;
 
     let addr = SocketAddr::new(args.listen, args.port);
-    let listener = TcpListener::bind(addr).await.with_context(|| format!("cannot listen on {addr}"))?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot listen on {addr}"))?;
 
     let proxy_host = if args.listen.is_unspecified() {
         "127.0.0.1".to_string()
@@ -93,17 +106,44 @@ async fn main() -> Result<()> {
     let proxy_url = format!("http://{proxy_host}:{}", args.port);
 
     if created {
-        println!("roxy: generated a new CA certificate in {}", ca.cert_path.parent().unwrap().display());
+        println!(
+            "roxy: generated a new CA certificate in {}",
+            ca.cert_path.parent().unwrap().display()
+        );
     }
     if created || args.show_trust {
         print!("{}", instructions::trust_store(&ca.cert_path, &ca.der_path));
     }
     print!("{}", instructions::environment(&proxy_url, &ca.cert_path));
     println!();
-    println!("roxy listening on {addr}{}", if args.listen.is_unspecified() { " (all interfaces)" } else { "" });
-    println!("  CA certificate : {}{}", ca.cert_path.display(), if created { "" } else { "  (--show-trust for install instructions)" });
-    println!("  access log     : {}", rec.log_dir().join("access.log").display());
-    println!("  traffic        : {}", rec.log_dir().join("<client_ip>").join(rec.session()).display());
+    println!(
+        "roxy listening on {addr}{}",
+        if args.listen.is_unspecified() {
+            " (all interfaces)"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "  CA certificate : {}{}",
+        ca.cert_path.display(),
+        if created {
+            ""
+        } else {
+            "  (--show-trust for install instructions)"
+        }
+    );
+    println!(
+        "  access log     : {}",
+        rec.log_dir().join("access.log").display()
+    );
+    println!(
+        "  traffic        : {}",
+        rec.log_dir()
+            .join("<client_ip>")
+            .join(rec.session())
+            .display()
+    );
     if args.insecure {
         println!("  WARNING        : upstream certificates are NOT verified (--insecure)");
     }
@@ -114,7 +154,10 @@ async fn main() -> Result<()> {
         rec,
         tls: TlsConnector::from(Arc::new(client_config(provider.clone(), args.insecure)?)),
         provider,
-        decode_bodies: !args.raw_bodies,
+        body_options: recorder::BodyOptions {
+            decode: !args.raw_bodies,
+            multipart_max: args.multipart_max_mb.saturating_mul(1024 * 1024),
+        },
         verbose: args.verbose,
     });
 
@@ -143,8 +186,8 @@ async fn main() -> Result<()> {
 }
 
 fn client_config(provider: Arc<CryptoProvider>, insecure: bool) -> Result<ClientConfig> {
-    let builder =
-        ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
     let mut config = if insecure {
         builder
             .dangerous()
@@ -183,7 +226,12 @@ impl ServerCertVerifier for NoVerify {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -192,7 +240,12 @@ impl ServerCertVerifier for NoVerify {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
