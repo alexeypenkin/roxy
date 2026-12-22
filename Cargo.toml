@@ -1,0 +1,20 @@
+[package]
+name = "roxy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+brotli = "9.1.6"
+bytes = "1.12.2"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+httparse = "1.10.1"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem", "x509-parser"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rustls-native-certs = "0.8.5"
+time = "0.3.55"
+tokio = { version = "1.55.0", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+webpki-roots = "1.0.12"

@@ -1,0 +1,201 @@
+//! roxy: a logging proxy for HTTP, HTTPS, WS and WSS traffic.
+
+mod ca;
+mod http;
+mod instructions;
+mod proxy;
+mod recorder;
+mod ws;
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsConnector;
+
+use crate::ca::CertAuthority;
+use crate::proxy::Ctx;
+use crate::recorder::Recorder;
+
+#[derive(Parser, Debug)]
+#[command(name = "roxy", version, about = "Logging proxy for HTTP, HTTPS, WS and WSS traffic")]
+struct Args {
+    /// Address to listen on (use 0.0.0.0 or :: to accept remote clients)
+    #[arg(short, long, default_value = "127.0.0.1")]
+    listen: IpAddr,
+
+    /// Port to listen on
+    #[arg(short, long, default_value_t = 8080)]
+    port: u16,
+
+    /// Directory holding the CA certificate and key (created if missing)
+    #[arg(long, default_value = "config")]
+    config_dir: PathBuf,
+
+    /// Directory for access.log and recorded traffic (created if missing)
+    #[arg(long, default_value = "log")]
+    log_dir: PathBuf,
+
+    /// Maximum length of the escaped request path in recorded file names
+    #[arg(long, default_value_t = 200)]
+    max_path_len: usize,
+
+    /// Do not verify upstream server certificates
+    #[arg(short = 'k', long)]
+    insecure: bool,
+
+    /// Store bodies exactly as transferred (do not undo gzip/deflate/br)
+    #[arg(long)]
+    raw_bodies: bool,
+
+    /// Print trust-store instructions even if the CA already exists
+    #[arg(long)]
+    show_trust: bool,
+
+    /// Do not echo access log lines to stdout
+    #[arg(short, long)]
+    quiet: bool,
+
+    /// Print connection-level errors to stderr
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    // ring lacks post-quantum key exchange (hence deprecated), irrelevant for a local debugging proxy.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+
+    let (ca, created) = CertAuthority::load_or_create(&args.config_dir)?;
+    let session = chrono::Local::now().format("%Y%m%d_%H%M").to_string();
+    let rec = Recorder::new(&args.log_dir, session, args.max_path_len, args.quiet)
+        .with_context(|| format!("cannot initialise log dir {}", args.log_dir.display()))?;
+
+    let addr = SocketAddr::new(args.listen, args.port);
+    let listener = TcpListener::bind(addr).await.with_context(|| format!("cannot listen on {addr}"))?;
+
+    let proxy_host = if args.listen.is_unspecified() {
+        "127.0.0.1".to_string()
+    } else if args.listen.is_ipv6() {
+        format!("[{}]", args.listen)
+    } else {
+        args.listen.to_string()
+    };
+    let proxy_url = format!("http://{proxy_host}:{}", args.port);
+
+    if created {
+        println!("roxy: generated a new CA certificate in {}", ca.cert_path.parent().unwrap().display());
+    }
+    if created || args.show_trust {
+        print!("{}", instructions::trust_store(&ca.cert_path, &ca.der_path));
+    }
+    print!("{}", instructions::environment(&proxy_url, &ca.cert_path));
+    println!();
+    println!("roxy listening on {addr}{}", if args.listen.is_unspecified() { " (all interfaces)" } else { "" });
+    println!("  CA certificate : {}{}", ca.cert_path.display(), if created { "" } else { "  (--show-trust for install instructions)" });
+    println!("  access log     : {}", rec.log_dir().join("access.log").display());
+    println!("  traffic        : {}", rec.log_dir().join("<client_ip>").join(rec.session()).display());
+    if args.insecure {
+        println!("  WARNING        : upstream certificates are NOT verified (--insecure)");
+    }
+    println!();
+
+    let ctx = Arc::new(Ctx {
+        ca,
+        rec,
+        tls: TlsConnector::from(Arc::new(client_config(provider.clone(), args.insecure)?)),
+        provider,
+        decode_bodies: !args.raw_bodies,
+        verbose: args.verbose,
+    });
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(x) => x,
+                    Err(e) => { eprintln!("roxy: accept failed: {e}"); continue; }
+                };
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = proxy::handle_client(stream, peer, ctx.clone()).await
+                        && ctx.verbose
+                    {
+                        eprintln!("roxy: {}: {e:#}", peer.ip().to_canonical());
+                    }
+                });
+            }
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nroxy: shutting down");
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn client_config(provider: Arc<CryptoProvider>, insecure: bool) -> Result<ClientConfig> {
+    let builder =
+        ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
+    let mut config = if insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_no_client_auth()
+    } else {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+#[derive(Debug)]
+struct NoVerify(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
