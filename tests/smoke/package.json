@@ -1,0 +1,8 @@
+{
+  "name": "roxy-smoke-test",
+  "private": true,
+  "description": "Opens a real site in headless Chromium through roxy",
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}

@@ -1,3 +1,5 @@
 /target
 /config
 /log
+/tests/smoke/node_modules
+/tests/smoke/package-lock.json
