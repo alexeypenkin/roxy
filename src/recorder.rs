@@ -77,7 +77,8 @@ impl Recorder {
             escape(method, MAX_METHOD)
         );
         let budget = MAX_FILE_NAME.saturating_sub(prefix.len() + LONGEST_SUFFIX.len());
-        // The leading '/' carries no information; "/" itself becomes empty.
+        // Without the query string and the leading '/' ("/" itself becomes empty).
+        let path = path.split('?').next().unwrap_or("");
         let path = path.strip_prefix('/').unwrap_or(path);
         let name = format!("{prefix}{}", escape(path, self.max_path.min(budget)));
         Ok(dir.join(name))
@@ -375,7 +376,12 @@ mod tests {
                 "/?q=1",
             )
             .unwrap();
-        assert!(p.ends_with("0004_example.com_443_GET_-q-1"));
+        assert!(p.ends_with("0004_example.com_443_GET_"));
+        let ip = "127.0.0.1".parse().unwrap();
+        let p = rec
+            .begin(ip, "example.com", 443, "GET", "/a/b.json?x=1&y=2")
+            .unwrap();
+        assert!(p.ends_with("0005_example.com_443_GET_a-b-json"));
         fs::remove_dir_all(dir).ok();
     }
 

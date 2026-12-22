@@ -29,8 +29,9 @@ log/<client_ip>/<YYYYMMDD_HHMM>/                  one folder per roxy start
 * Example: `0003_api.example.com_443_DELETE_users-42.res.404.body.json`.
 * `<code>` is the final response status (200, 404, ...; 101 for WebSockets,
   502 when roxy could not reach the server).
-* `<path>` is the request path + query without the leading `/` (so it is empty
-  for `/`), and `<method>` the HTTP method. In both,
+* `<path>` is the request path without the query string (`?...`) and without
+  the leading `/`, so it is empty for `/`. The full URL is in `.req.head` and
+  `access.log`. `<method>` is the HTTP method. In both,
   every character outside `[A-Za-z0-9]` becomes `-`. The host keeps its dots.
   `<path>` is cut to `--max-path-len` characters (default 120). If needed it is
   cut further so the file name stays within the usual 255-byte filesystem limit.
